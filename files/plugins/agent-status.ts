@@ -1152,7 +1152,8 @@ async function loadModel() {
 }
 
 function errText(e: any) {
-  const m = e?.data?.message ?? e?.message ?? e?.name ?? String(e ?? "")
+  const msg = e?.data?.message ?? e?.message
+  const m = msg ? (e?.name && e.name !== "Error" && !String(msg).startsWith(e.name) ? e.name + ": " + msg : msg) : (e?.name ?? String(e ?? ""))
   return String(m).replace(/\s+/g, " ").slice(0, 160)
 }
 
@@ -1161,22 +1162,22 @@ async function sdkPrompt(sid: string, body: any, dir?: string): Promise<any> {
   if (!body.model && lastModel) body = { ...body, model: lastModel }
   const v2 = { sessionID: sid, ...(dir ? { directory: dir } : {}), ...body }
   const v1 = { path: { id: sid }, ...(dir ? { query: { directory: dir } } : {}), body }
-  let lastErr: any = null
+  const errs: string[] = []
   for (const arg of isV2() ? [v2, v1] : [v1, v2]) {
     try {
       const r = await c.session.prompt(arg)
       if (r?.error) {
-        lastErr = new Error(JSON.stringify(r.error).slice(0, 300))
+        errs.push(errText(r.error) + (r.error?.data?.message ? "" : " " + JSON.stringify(r.error).slice(0, 120)))
         continue
       }
       const ie = r?.data?.info?.error
       if (ie && !textOf(r.data)) throw new Error((ie.name ? ie.name + ": " : "") + errText(ie))
       if (r?.data?.parts || r?.data?.info) return r.data
     } catch (e) {
-      lastErr = e
+      errs.push(errText(e))
     }
   }
-  throw lastErr ?? new Error("prompt failed")
+  throw new Error(errs.length ? errs[0] + (errs[1] && errs[1] !== errs[0] ? " · 다른 호출 방식: " + errs[1] : "") : "prompt failed")
 }
 
 async function readSid(path: () => string): Promise<string | null> {
@@ -1202,7 +1203,14 @@ async function loadTheme() {
 }
 
 async function loadRoomSessions() {
-  chatSid = await readSid(CHAT_SESSION_PATH)
+  // 단톡방 세션은 폴더를 정해서 만든다. 폴더 기록이 없는 예전 세션은 버리고 새로 만든다(윈도우에서 서버 기본 폴더로 열려 오류가 났다)
+  try {
+    const j = JSON.parse(await Bun.file(CHAT_SESSION_PATH()).text())
+    if (j?.id && j?.dir) {
+      chatSid = String(j.id)
+      chatDir = String(j.dir)
+    }
+  } catch {}
   try {
     const f = Bun.file(WORK_SESSION_PATH())
     if (await f.exists()) {
@@ -1213,10 +1221,12 @@ async function loadRoomSessions() {
   } catch {}
 }
 
+let chatDir = ""
 async function ensureChatSession(): Promise<string | null> {
   if (chatSid) return chatSid
-  chatSid = await sdkCreateSession("헬피 팀룸 · 단톡방")
-  if (chatSid) await Bun.write(CHAT_SESSION_PATH(), JSON.stringify({ id: chatSid, at: now() }))
+  chatDir = projectDir || baseDir
+  chatSid = await sdkCreateSession("헬피 팀룸 · 단톡방", chatDir)
+  if (chatSid) await Bun.write(CHAT_SESSION_PATH(), JSON.stringify({ id: chatSid, dir: chatDir, at: now() }))
   return chatSid
 }
 
@@ -1284,7 +1294,7 @@ async function talk(system: string, prompt: string): Promise<string> {
   const sid = await ensureChatSession()
   if (!sid) throw new Error("대화 세션을 만들지 못함")
   try {
-    return textOf(await sdkPrompt(sid, body()))
+    return textOf(await sdkPrompt(sid, body(), chatDir || undefined))
   } catch (e) {
     // 세션이 지워졌을 때만 새로 만들어 한 번 더 (다른 오류마다 새 세션을 만들면 목록이 쌓인다)
     if (!/not.?found|404|no such session/i.test(errText(e))) throw e
@@ -1292,7 +1302,7 @@ async function talk(system: string, prompt: string): Promise<string> {
     try { await Bun.write(CHAT_SESSION_PATH(), "{}") } catch {}
     const sid2 = await ensureChatSession()
     if (!sid2) throw e
-    return textOf(await sdkPrompt(sid2, body()))
+    return textOf(await sdkPrompt(sid2, body(), chatDir || undefined))
   }
 }
 
