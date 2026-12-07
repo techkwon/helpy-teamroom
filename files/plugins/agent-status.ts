@@ -1130,8 +1130,35 @@ async function sdkCreateSession(title: string, dir?: string): Promise<string | n
   return null
 }
 
+// 사용자가 헬피에서 마지막으로 쓴 모델 — 팀룸도 같은 모델로 부른다(기본 모델이 비어 있는 새 설치 대비)
+let lastModel: { providerID: string; modelID: string } | null = null
+
+async function loadModel() {
+  // 헬피가 기억하는 최근 모델(state/opencode/model.json) — 파일만 읽는다
+  const cands = [
+    process.env.XDG_STATE_HOME ? joinPath(process.env.XDG_STATE_HOME, "opencode", "model.json") : "",
+    fileURLToPath(new URL("../../../state/opencode/model.json", import.meta.url)),
+  ].filter(Boolean)
+  for (const f of cands) {
+    try {
+      const j = JSON.parse(await Bun.file(f).text())
+      const r = Array.isArray(j?.recent) ? j.recent[0] : null
+      if (r?.providerID && r?.modelID) {
+        lastModel = { providerID: String(r.providerID), modelID: String(r.modelID) }
+        return
+      }
+    } catch {}
+  }
+}
+
+function errText(e: any) {
+  const m = e?.data?.message ?? e?.message ?? e?.name ?? String(e ?? "")
+  return String(m).replace(/\s+/g, " ").slice(0, 160)
+}
+
 async function sdkPrompt(sid: string, body: any, dir?: string): Promise<any> {
   const c = chatClient
+  if (!body.model && lastModel) body = { ...body, model: lastModel }
   const v2 = { sessionID: sid, ...(dir ? { directory: dir } : {}), ...body }
   const v1 = { path: { id: sid }, ...(dir ? { query: { directory: dir } } : {}), body }
   let lastErr: any = null
@@ -1142,6 +1169,8 @@ async function sdkPrompt(sid: string, body: any, dir?: string): Promise<any> {
         lastErr = new Error(JSON.stringify(r.error).slice(0, 300))
         continue
       }
+      const ie = r?.data?.info?.error
+      if (ie && !textOf(r.data)) throw new Error((ie.name ? ie.name + ": " : "") + errText(ie))
       if (r?.data?.parts || r?.data?.info) return r.data
     } catch (e) {
       lastErr = e
@@ -1257,7 +1286,8 @@ async function talk(system: string, prompt: string): Promise<string> {
   try {
     return textOf(await sdkPrompt(sid, body()))
   } catch (e) {
-    // 세션이 지워졌으면 새로 만들어 한 번 더
+    // 세션이 지워졌을 때만 새로 만들어 한 번 더 (다른 오류마다 새 세션을 만들면 목록이 쌓인다)
+    if (!/not.?found|404|no such session/i.test(errText(e))) throw e
     chatSid = null
     try { await Bun.write(CHAT_SESSION_PATH(), "{}") } catch {}
     const sid2 = await ensureChatSession()
@@ -1301,7 +1331,7 @@ async function runTeam(job: ChatJob) {
     out = parseOut(raw)
   } catch (e) {
     console.error("[agent-status] team chat", e)
-    out = { replies: [{ who: LEAD.id, text: "앗, 지금 연결이 잠깐 불안정하네요. 잠시 후 다시 말씀해 주시겠어요?" }], work: null, tasks: [] }
+    out = { replies: [{ who: LEAD.id, text: "앗, 지금 답을 못 드리고 있어요. 잠시 후 다시 말씀해 주시겠어요?\n(오류: " + errText(e) + ")" }], work: null, tasks: [] }
   }
   markRead(job.userMsgId)
   // 단체방은 팀장(리더)이 먼저 말한다
@@ -1324,7 +1354,7 @@ async function runDm(job: ChatJob, p: Persona) {
     replies = parseOut(raw).replies
   } catch (e) {
     console.error("[agent-status] dm", e)
-    replies = [{ who: p.id, text: "앗 죄송해요, 메신저가 잠깐 끊겼어요. 다시 한번 보내 주시겠어요?" }]
+    replies = [{ who: p.id, text: "앗 죄송해요, 지금 답을 못 드리고 있어요. 다시 한번 보내 주시겠어요?\n(오류: " + errText(e) + ")" }]
   }
   markRead(job.userMsgId)
   await postReplies(ch, first, replies, p)
@@ -1514,7 +1544,7 @@ async function pumpWork() {
           report = report ? "📋 결과 보고드립니다.\n\n" + report : "작업은 끝났는데 보고 내용이 비어 있네요. 「헬피 팀룸 · 팀 작업」 세션에서 확인 부탁드립니다."
         } catch (e) {
           console.error("[agent-status] team work", e)
-          report = "팀 작업을 진행하지 못했습니다. 잠시 뒤 다시 지시해 주시면 바로 진행하겠습니다."
+          report = "팀 작업을 진행하지 못했습니다. 잠시 뒤 다시 지시해 주시면 바로 진행하겠습니다.\n(오류: " + errText(e) + ")"
         }
         activeWork.delete(sid)
         fillBubble(bubble, LEAD, report.slice(0, 2500))
@@ -1538,7 +1568,7 @@ async function pumpWork() {
           if (!report) report = "작업은 마쳤는데 보고가 비었습니다. 팀 작업 세션에서 확인 부탁드립니다."
         } catch (e) {
           console.error("[agent-status] member work", e)
-          report = "맡은 일을 진행하지 못했습니다. 세션이 다른 일을 하고 있거나 연결이 끊겼을 수 있어요."
+          report = "맡은 일을 진행하지 못했습니다. 세션이 다른 일을 하고 있거나 연결이 끊겼을 수 있어요.\n(오류: " + errText(e) + ")"
         }
         activeWork.delete(sid)
         const head = w.tools ? "✅ " + t.task.slice(0, 60) + " (" + w.tools + "단계)\n" : "✅ " + t.task.slice(0, 60) + "\n"
@@ -1901,6 +1931,7 @@ export const AgentStatus = async (ctx: any) => {
   await loadRoomSessions()
   await loadTheme()
   await loadSettings()
+  await loadModel()
   startServer()
   return {
     "chat.message": async (input: any, output: any) => {
@@ -1934,6 +1965,7 @@ export const AgentStatus = async (ctx: any) => {
         const providerID = input?.provider?.info?.id ?? input?.provider?.id ?? input?.model?.providerID ?? "?"
         const modelID = input?.model?.id ?? input?.model?.modelID ?? "?"
         const s = upsert(input?.sessionID, input?.agent, providerID, modelID)
+        if (!isRoomSession(input?.sessionID) && !s.parentID && providerID !== "?" && modelID !== "?") lastModel = { providerID, modelID }
         S.reqs++
         pushEv(s, "req", "요청")
         broadcast()
